@@ -9,8 +9,9 @@ Per case, with n = number of usable items (weight <= W, value > 0):
   * else DP over capacities if n*W <= 2,000,000
   * else DP over values if n*total value <= 2,000,000
   * else meet-in-the-middle if n <= 30
-  * else a Pareto-frontier DP (safe fallback; the brief guarantees one of
-    the four bounds above holds for every case)
+  * else a Pareto-frontier DP with branch-and-bound pruning (safe
+    fallback; the brief guarantees one of the four bounds above holds
+    for every case)
 
 DPs use list comprehensions over slices (no per-cell Python loop) and the
 input is parsed with a single map(int, data.split()).
@@ -77,21 +78,101 @@ def mitm(items, W):
 
 
 def pareto(items, W):
-    """Pareto-frontier DP: keeps (weight, value) pairs no other pair beats."""
-    frontier = [(0, 0)]
+    """Pareto-frontier DP with branch-and-bound pruning.
+
+    Items are processed in decreasing value/weight density. The frontier
+    is kept sorted by weight with strictly increasing values, and one
+    item's candidates inherit that order, so the merge is a single linear
+    pass (no re-sort per item) with dominance pruning on the fly.
+
+    After each item, entries that cannot beat the incumbent are dropped:
+    for an entry (weight, value) the fractional-knapsack value of the
+    remaining items (via prefix sums + binary search, compared in exact
+    integer arithmetic) is a valid upper bound on what it can still gain,
+    and the incumbent is a feasible greedy solution improved by the best
+    frontier entry seen so far. Dropping an entry whose bound is <= the
+    incumbent can never lose the optimum -- but the incumbent itself is
+    not stored in the frontier, so the final answer is the max of the
+    frontier's best entry and the incumbent. Zero-weight items are always
+    taken, so their value is added up front.
+    """
+    free_v = 0
+    nz = []
     for w, v in items:
+        if w > W:
+            continue  # can never be taken
+        if w == 0:
+            free_v += v
+        else:
+            nz.append((w, v))
+    items = sorted(nz, key=lambda p: p[1] / p[0], reverse=True)
+    n = len(items)
+    if n == 0:
+        return free_v
+    # Incumbent: greedy by density, plus the best single item.
+    G = 0
+    rem = W
+    for w, v in items:
+        if w <= rem:
+            rem -= w
+            G += v
+    G = max(G, max(v for _, v in items))
+    Pw = [0] * (n + 1)
+    Pv = [0] * (n + 1)
+    for i, (w, v) in enumerate(items):
+        Pw[i + 1] = Pw[i] + w
+        Pv[i + 1] = Pv[i] + v
+    frontier = [(0, 0)]
+    for i, (w, v) in enumerate(items):
         cand = [(fw + w, fv + v) for fw, fv in frontier if fw + w <= W]
-        if not cand:
-            continue
-        merged = sorted(frontier + cand)
-        new = []
-        best = -1
-        for fw, fv in merged:
-            if fv > best:
-                best = fv
-                new.append((fw, fv))
-        frontier = new
-    return frontier[-1][1]
+        if cand:
+            new = []
+            best = -1
+            a = 0
+            b = 0
+            nf = len(frontier)
+            nc = len(cand)
+            while a < nf or b < nc:
+                if b >= nc or (a < nf and frontier[a][0] <= cand[b][0]):
+                    fw, fv = frontier[a]
+                    a += 1
+                else:
+                    fw, fv = cand[b]
+                    b += 1
+                if fv > best:
+                    best = fv
+                    if new and new[-1][0] == fw:
+                        new[-1] = (fw, fv)
+                    else:
+                        new.append((fw, fv))
+            frontier = new
+            if frontier[-1][1] > G:
+                G = frontier[-1][1]
+        if i + 1 < n:
+            base_w = Pw[i + 1]
+            base_v = Pv[i + 1]
+            kept = []
+            for idx, (fw, fv) in enumerate(frontier):
+                # Keep the empty solution: it anchors the frontier, and
+                # its bound equals the fractional optimum, which can tie
+                # the incumbent exactly (then every entry would be
+                # pruned and the frontier would come out empty).
+                if idx == 0:
+                    kept.append((fw, fv))
+                    continue
+                R = W - fw
+                m = bisect_right(Pw, base_w + R, i + 1, n + 1) - 1
+                whole_v = Pv[m] - base_v
+                rem_cap = base_w + R - Pw[m]
+                if m < n and rem_cap > 0:
+                    wm, vm = items[m]
+                    if (fv + whole_v - G) * wm + rem_cap * vm <= 0:
+                        continue
+                elif fv + whole_v <= G:
+                    continue
+                kept.append((fw, fv))
+            frontier = kept
+    return max(frontier[-1][1], G) + free_v
 
 
 def solve_case(items, W):
